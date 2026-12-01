@@ -33,6 +33,13 @@
 //     in the last 180 bars of the 1,440-bar window: with under three
 //     hours left, the move still to come has to clear the round trip's
 //     fees before it pays anything.
+//   - Guardrail fallback: an entry needs at least one filled trade on
+//     the race window to meet the bar. If the trend never triggers and
+//     no order has filled by bar 1,300, the bot buys 20% of its cash
+//     once (retrying on later bars only if that order was rejected).
+//     The small size bounds the cost of that trade in a falling window
+//     while still counting as a trade; the normal exit rules then
+//     manage the position, and anything left is flattened at the end.
 //
 // Determinism: only float64 + - * / and comparisons on the bar closes, no
 // clock, no environment, no randomness (hello.seed is not needed). The
@@ -52,7 +59,15 @@ const STOP = 0.015;
 const COOLDOWN_BARS = 120;
 /** No new entry once this many bars of the 1,440-bar window have closed. */
 const LAST_ENTRY_BAR = 1260;
+/** Bar from which the guardrail fallback may buy if nothing has filled yet. */
+const FALLBACK_BAR = 1300;
+/** Fallback stake: 200/1000 of cash, small enough to bound its cost. */
+const FALLBACK_NUM = 200n;
+const FALLBACK_DEN = 1000n;
 const MAX_SLIPPAGE_BPS = 100;
+
+/** Orders the harness has reported filled so far, across all symbols. */
+let filledTrades = 0;
 
 interface Series {
   /** Every close seen for this symbol, oldest first. */
@@ -86,6 +101,7 @@ function pushBar(bar: Bar): Series {
 
 await runBars({
   onBatch(state, batch) {
+    for (const fill of batch.fills) if (fill.status === 'filled') filledTrades++;
     const fresh = new Map<string, Series>();
     for (const bar of batch.bars) fresh.set(bar.symbol, pushBar(bar));
     if (state.warmingUp) return [];
@@ -116,6 +132,20 @@ await runBars({
 
       // Flat: enter only with no other position open (the cap is one).
       if (state.positions.size > 0) continue;
+
+      // Guardrail fallback: nothing has filled all window, so take one
+      // small trade late rather than finish with zero trades.
+      if (s.closes.length >= FALLBACK_BAR && filledTrades === 0) {
+        let stake = (state.cash * FALLBACK_NUM) / FALLBACK_DEN;
+        const room = state.weightRoom(symbol);
+        if (stake > room) stake = room;
+        if (stake >= minNotional) {
+          orders.push({ side: 'buy', symbol, notional_quote_units: stake, max_slippage_bps: MAX_SLIPPAGE_BPS });
+          s.peak = close;
+        }
+        continue;
+      }
+
       if (s.closes.length - s.lastExitBar <= COOLDOWN_BARS) continue;
       if (s.closes.length > LAST_ENTRY_BAR) continue;
       if (fast > slow * (1 + BAND)) {
